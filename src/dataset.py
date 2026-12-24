@@ -130,6 +130,13 @@ class Imagenet100XZK(Dataset):
         return xzk, label
 
 
+def _open_h5_readonly(path: Path):
+    try:
+        return h5py.File(path, "r", locking=False)
+    except TypeError:
+        return h5py.File(path, "r")
+
+
 class Imagenet100QuantileK(Dataset):
     """Fork-safe HDF5 reader for C-channel quantile-La JND K-maps [C, H, W]."""
 
@@ -138,7 +145,7 @@ class Imagenet100QuantileK(Dataset):
         self.h5_path = Path(h5_path)
         self.transform = transform
 
-        with h5py.File(self.h5_path, "r") as f:
+        with _open_h5_readonly(self.h5_path) as f:
             if dataset_key is not None:
                 if dataset_key not in f:
                     raise KeyError(f"Dataset key '{dataset_key}' not found in {self.h5_path}")
@@ -177,7 +184,7 @@ class Imagenet100QuantileK(Dataset):
 
     def __getitem__(self, idx):
         if self._h5 is None or os.getpid() != self._pid:
-            self._h5 = h5py.File(self.h5_path, "r")
+            self._h5 = _open_h5_readonly(self.h5_path)
             self._pid = os.getpid()
 
         k_arr = torch.from_numpy(np.asarray(self._h5[self._key][idx], dtype=np.float32))

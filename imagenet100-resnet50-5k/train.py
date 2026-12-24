@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
 from pathlib import Path
+
+os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -153,6 +156,7 @@ def main():
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--no-dp", action="store_true")
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--max-samples", type=int, default=None)
     args = parser.parse_args()
 
@@ -183,6 +187,9 @@ def main():
         pin_memory=(device.type == "cuda"),
         persistent_workers=(args.num_workers > 0),
     )
+    if args.num_workers > 0:
+        loader_kwargs["prefetch_factor"] = 2
+        loader_kwargs["multiprocessing_context"] = "spawn"
     train_loader = DataLoader(train_ds, shuffle=True, **loader_kwargs)
     val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
 
@@ -250,7 +257,8 @@ def main():
         tr_correct = 0.0
         tr_total = 0
 
-        for x, y in train_loader:
+        num_batches = len(train_loader)
+        for batch_idx, (x, y) in enumerate(train_loader, start=1):
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
@@ -277,6 +285,17 @@ def main():
             else:
                 tr_correct += int((preds == y).sum().item())
             tr_total += int(y.size(0))
+
+            if args.log_every > 0 and (
+                batch_idx % args.log_every == 0 or (epoch == start_epoch and batch_idx == 10)
+            ):
+                elapsed = max(time.perf_counter() - t0, 1e-6)
+                ips = tr_total / elapsed
+                print(
+                    f"[{tag}] Ep {epoch:03d} | batch {batch_idx}/{num_batches} | "
+                    f"loss={tr_loss_sum / max(tr_total, 1):.4f} | {ips:.1f} img/s | {elapsed:.1f}s",
+                    flush=True,
+                )
 
         scheduler.step()
         tr_loss = tr_loss_sum / max(tr_total, 1)
