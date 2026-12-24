@@ -73,8 +73,8 @@ class NormalizedModel(nn.Module):
     def __init__(self, backbone: nn.Module, mean, std):
         super().__init__()
         self.backbone = backbone
-        mean_t = torch.as_tensor(mean, dtype=torch.float32).view(1, 3, 1, 1)
-        std_t = torch.as_tensor(std, dtype=torch.float32).view(1, 3, 1, 1).clamp(min=1e-6)
+        mean_t = torch.as_tensor(mean, dtype=torch.float32).view(1, -1, 1, 1)
+        std_t = torch.as_tensor(std, dtype=torch.float32).view(1, -1, 1, 1).clamp(min=1e-6)
         self.register_buffer("mean", mean_t)
         self.register_buffer("std", std_t)
 

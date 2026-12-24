@@ -128,3 +128,61 @@ class Imagenet100XZK(Dataset):
 
         label = int(self._h5["labels"][idx])
         return xzk, label
+
+
+class Imagenet100QuantileK(Dataset):
+    """Fork-safe HDF5 reader for C-channel quantile-La JND K-maps [C, H, W]."""
+
+    def __init__(self, h5_path, dataset_key: str | None = None, transform=None):
+        super().__init__()
+        self.h5_path = Path(h5_path)
+        self.transform = transform
+
+        with h5py.File(self.h5_path, "r") as f:
+            if dataset_key is not None:
+                if dataset_key not in f:
+                    raise KeyError(f"Dataset key '{dataset_key}' not found in {self.h5_path}")
+                self._key = dataset_key
+            elif "k5" in f:
+                self._key = "k5"
+            elif "k" in f:
+                self._key = "k"
+            else:
+                raise KeyError(f"Neither 'k5' nor 'k' found in {self.h5_path}")
+            self._len = int(len(f["labels"]))
+            self.num_channels = int(f[self._key].shape[1])
+
+        self._h5 = None
+        self._pid = None
+
+    def __len__(self):
+        return self._len
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_h5"] = None
+        state["_pid"] = None
+        return state
+
+    def close(self):
+        if self._h5 is not None:
+            try:
+                self._h5.close()
+            except Exception:
+                pass
+            self._h5 = None
+
+    def __del__(self):
+        self.close()
+
+    def __getitem__(self, idx):
+        if self._h5 is None or os.getpid() != self._pid:
+            self._h5 = h5py.File(self.h5_path, "r")
+            self._pid = os.getpid()
+
+        k_arr = torch.from_numpy(np.asarray(self._h5[self._key][idx], dtype=np.float32))
+        if self.transform is not None:
+            k_arr = self.transform(k_arr)
+
+        label = int(self._h5["labels"][idx])
+        return k_arr, label
