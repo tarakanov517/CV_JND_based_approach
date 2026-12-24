@@ -228,8 +228,6 @@ def main():
     seed_everything(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = (device.type == "cuda") and (not args.no_amp)
-    if device.type == "cuda":
-        torch.backends.cudnn.benchmark = True
     n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
     use_dp = (n_gpus > 1) and (not args.no_dp)
 
