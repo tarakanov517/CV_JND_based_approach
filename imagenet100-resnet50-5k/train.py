@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -24,7 +25,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Subset
 from torchvision import models, transforms as T
 
-from src.dataset import Imagenet100QuantileK
+from src.dataset import BlockShuffledQuantileK, Imagenet100QuantileK
 from src.model import NormalizedModel
 
 
@@ -55,20 +56,81 @@ def build_resnet50_multich(num_channels: int, num_classes: int = 100) -> nn.Modu
     return backbone
 
 
-def build_datasets(h5_dir: Path, num_channels: int, max_samples: int | None):
+def maybe_stage_kaggle_h5(h5_dir: Path, num_channels: int, disable_stage: bool = False) -> tuple[Path, bool]:
+    if not str(h5_dir).startswith("/kaggle/input"):
+        return h5_dir, False
+    if disable_stage:
+        print(f"[kaggle] --no-stage set -> using BlockShuffledQuantileK directly on {h5_dir}", flush=True)
+        return h5_dir, True
+
+    need_files = [
+        f"train_k{num_channels}.h5",
+        f"validation_k{num_channels}.h5",
+        f"k{num_channels}_stats.json",
+    ]
+    existing = [h5_dir / fn for fn in need_files if (h5_dir / fn).exists()]
+    need_bytes = sum(p.stat().st_size for p in existing)
+    free_bytes = shutil.disk_usage("/tmp").free
+    headroom = 2 * (1024 ** 3)
+    print(
+        f"[kaggle] /tmp free={free_bytes / (1024**3):.1f} GB | HDF5 size={need_bytes / (1024**3):.1f} GB",
+        flush=True,
+    )
+    if free_bytes >= need_bytes + headroom:
+        dst_dir = Path("/tmp/h5_local")
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        for src in existing:
+            dst = dst_dir / src.name
+            if dst.exists() and dst.stat().st_size == src.stat().st_size:
+                print(f"[kaggle] already cached: {dst}", flush=True)
+                continue
+            t0 = time.perf_counter()
+            print(f"[kaggle] staging {src.name} ({src.stat().st_size / (1024**3):.2f} GB) -> {dst} ...", flush=True)
+            shutil.copyfile(src, dst)
+            dt = max(time.perf_counter() - t0, 1e-6)
+            mb_s = (src.stat().st_size / (1024**2)) / dt
+            print(f"[kaggle]   done in {dt:.1f}s ({mb_s:.1f} MB/s)", flush=True)
+        return dst_dir, False
+
+    print(
+        "[kaggle] not enough space in /tmp for full HDF5 staging -> "
+        "switching to BlockShuffledQuantileK (64x fewer seeks).",
+        flush=True,
+    )
+    return h5_dir, True
+
+
+def build_datasets(
+    h5_dir: Path,
+    num_channels: int,
+    max_samples: int | None,
+    use_block_shuffle: bool = False,
+    seed: int = 42,
+):
     train_tf = T.Compose([
         T.RandomHorizontalFlip(p=0.5),
         T.RandomCrop(224, padding=28, padding_mode="reflect"),
         T.RandomErasing(p=0.25, scale=(0.02, 0.20), value=0),
     ])
-    train_ds = Imagenet100QuantileK(h5_dir / f"train_k{num_channels}.h5", transform=train_tf)
-    val_ds = Imagenet100QuantileK(h5_dir / f"validation_k{num_channels}.h5", transform=None)
-    mean, std = load_k_stats(h5_dir, num_channels)
+    if use_block_shuffle:
+        train_ds = BlockShuffledQuantileK(
+            h5_dir / f"train_k{num_channels}.h5",
+            transform=train_tf,
+            block_size=64,
+            pool_blocks=64,
+            seed=seed,
+            max_samples=max_samples,
+        )
+    else:
+        train_ds = Imagenet100QuantileK(h5_dir / f"train_k{num_channels}.h5", transform=train_tf)
+        if max_samples is not None:
+            train_ds = Subset(train_ds, range(min(len(train_ds), max_samples)))
 
+    val_ds = Imagenet100QuantileK(h5_dir / f"validation_k{num_channels}.h5", transform=None)
     if max_samples is not None:
-        train_ds = Subset(train_ds, range(min(len(train_ds), max_samples)))
         val_ds = Subset(val_ds, range(min(len(val_ds), max_samples)))
 
+    mean, std = load_k_stats(h5_dir, num_channels)
     return train_ds, val_ds, mean, std
 
 
@@ -155,6 +217,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--no-dp", action="store_true")
+    parser.add_argument("--no-stage", action="store_true")
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--max-samples", type=int, default=None)
@@ -172,26 +235,47 @@ def main():
     res_dir = args.results_dir if args.results_dir is not None else run_dir
     res_dir.mkdir(parents=True, exist_ok=True)
 
-    train_ds, val_ds, mean, std = build_datasets(args.h5_dir, args.num_channels, args.max_samples)
+    active_h5_dir, use_block_shuffle = maybe_stage_kaggle_h5(
+        args.h5_dir, args.num_channels, disable_stage=args.no_stage
+    )
+    train_ds, val_ds, mean, std = build_datasets(
+        active_h5_dir,
+        args.num_channels,
+        args.max_samples,
+        use_block_shuffle=use_block_shuffle,
+        seed=args.seed,
+    )
     print(
         f"[{tag}] ResNet-50 ({args.num_channels}ch) | device={device}, gpus={n_gpus}, dp={use_dp}, amp={use_amp}, "
+        f"block_shuffle={use_block_shuffle}, h5_dir={active_h5_dir}, "
         f"train={len(train_ds)}, val={len(val_ds)}, "
         f"label_smoothing={args.label_smoothing}, cutmix_p={args.cutmix_prob}, warmup={args.warmup_epochs}",
         flush=True,
     )
     print(f"[{tag}] mean={[round(v, 4) for v in mean]}, std={[round(v, 4) for v in std]}", flush=True)
 
-    loader_kwargs = dict(
+    train_workers = min(args.num_workers, 2) if use_block_shuffle else args.num_workers
+    train_loader_kwargs = dict(
+        batch_size=args.batch_size,
+        num_workers=train_workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(train_workers > 0 and not use_block_shuffle),
+    )
+    if train_workers > 0:
+        train_loader_kwargs["prefetch_factor"] = 2
+        train_loader_kwargs["multiprocessing_context"] = "spawn"
+    train_loader = DataLoader(train_ds, shuffle=(not use_block_shuffle), **train_loader_kwargs)
+
+    val_loader_kwargs = dict(
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         pin_memory=(device.type == "cuda"),
         persistent_workers=(args.num_workers > 0),
     )
     if args.num_workers > 0:
-        loader_kwargs["prefetch_factor"] = 2
-        loader_kwargs["multiprocessing_context"] = "spawn"
-    train_loader = DataLoader(train_ds, shuffle=True, **loader_kwargs)
-    val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
+        val_loader_kwargs["prefetch_factor"] = 2
+        val_loader_kwargs["multiprocessing_context"] = "spawn"
+    val_loader = DataLoader(val_ds, shuffle=False, **val_loader_kwargs)
 
     backbone = build_resnet50_multich(num_channels=args.num_channels, num_classes=100)
     raw_model = NormalizedModel(backbone, mean=mean, std=std).to(device)
@@ -251,6 +335,8 @@ def main():
     model = nn.DataParallel(raw_model) if use_dp else raw_model
 
     for epoch in range(start_epoch, args.epochs + 1):
+        if use_block_shuffle:
+            train_ds.set_epoch(epoch)
         t0 = time.perf_counter()
         model.train()
         tr_loss_sum = 0.0

@@ -7,7 +7,7 @@ import h5py
 import numpy as np
 import torch
 from PIL import Image
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, IterableDataset, get_worker_info
 
 
 class Imagenet100(Dataset):
@@ -193,3 +193,91 @@ class Imagenet100QuantileK(Dataset):
 
         label = int(self._h5["labels"][idx])
         return k_arr, label
+
+
+class BlockShuffledQuantileK(IterableDataset):
+    """Contiguous block-reading HDF5 dataset with an in-RAM reservoir shuffle for FUSE/network filesystems."""
+
+    def __init__(
+        self,
+        h5_path,
+        dataset_key: str | None = None,
+        transform=None,
+        block_size: int = 64,
+        pool_blocks: int = 64,
+        seed: int = 42,
+        max_samples: int | None = None,
+    ):
+        super().__init__()
+        self.h5_path = Path(h5_path)
+        self.transform = transform
+        self.block_size = int(block_size)
+        self.pool_size = int(block_size) * int(pool_blocks)
+        self.seed = int(seed)
+        self._epoch = 0
+
+        with _open_h5_readonly(self.h5_path) as f:
+            if dataset_key is not None:
+                if dataset_key not in f:
+                    raise KeyError(f"Dataset key '{dataset_key}' not found in {self.h5_path}")
+                self._key = dataset_key
+            elif "k5" in f:
+                self._key = "k5"
+            elif "k" in f:
+                self._key = "k"
+            else:
+                raise KeyError(f"Neither 'k5' nor 'k' found in {self.h5_path}")
+            total = int(len(f["labels"]))
+            self.num_channels = int(f[self._key].shape[1])
+
+        self._len = total if max_samples is None else min(total, int(max_samples))
+
+    def set_epoch(self, epoch: int):
+        self._epoch = int(epoch)
+
+    def __len__(self):
+        return self._len
+
+    def __iter__(self):
+        import random
+
+        worker = get_worker_info()
+        num_workers = worker.num_workers if worker is not None else 1
+        worker_id = worker.id if worker is not None else 0
+
+        blocks = [
+            (s, min(s + self.block_size, self._len))
+            for s in range(0, self._len, self.block_size)
+        ]
+        block_rng = random.Random(self.seed + self._epoch * 1009)
+        block_rng.shuffle(blocks)
+        my_blocks = blocks[worker_id::num_workers]
+
+        rng = random.Random(self.seed + self._epoch * 1009 + worker_id * 7919)
+        pool: list[tuple[np.ndarray, int]] = []
+
+        with _open_h5_readonly(self.h5_path) as f:
+            ds_x = f[self._key]
+            ds_y = f["labels"]
+            for s, e in my_blocks:
+                xs = np.asarray(ds_x[s:e])
+                ys = np.asarray(ds_y[s:e])
+                for i in range(e - s):
+                    item = (xs[i], int(ys[i]))
+                    if len(pool) < self.pool_size:
+                        pool.append(item)
+                    else:
+                        j = rng.randrange(len(pool))
+                        out_x, out_y = pool[j]
+                        pool[j] = item
+                        t_x = torch.from_numpy(out_x.astype(np.float32, copy=False))
+                        if self.transform is not None:
+                            t_x = self.transform(t_x)
+                        yield t_x, out_y
+
+        rng.shuffle(pool)
+        for out_x, out_y in pool:
+            t_x = torch.from_numpy(out_x.astype(np.float32, copy=False))
+            if self.transform is not None:
+                t_x = self.transform(t_x)
+            yield t_x, out_y
