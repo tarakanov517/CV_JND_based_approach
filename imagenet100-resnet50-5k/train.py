@@ -151,12 +151,16 @@ def main():
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-amp", action="store_true")
+    parser.add_argument("--no-dp", action="store_true")
+    parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
     args = parser.parse_args()
 
     seed_everything(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = (device.type == "cuda") and (not args.no_amp)
+    n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
+    use_dp = (n_gpus > 1) and (not args.no_dp)
 
     tag = f"k{args.num_channels}"
     run_dir = args.out_dir / tag
@@ -166,7 +170,7 @@ def main():
 
     train_ds, val_ds, mean, std = build_datasets(args.h5_dir, args.num_channels, args.max_samples)
     print(
-        f"[{tag}] ResNet-50 ({args.num_channels}ch) | device={device}, amp={use_amp}, "
+        f"[{tag}] ResNet-50 ({args.num_channels}ch) | device={device}, gpus={n_gpus}, dp={use_dp}, amp={use_amp}, "
         f"train={len(train_ds)}, val={len(val_ds)}, "
         f"label_smoothing={args.label_smoothing}, cutmix_p={args.cutmix_prob}, warmup={args.warmup_epochs}",
         flush=True,
@@ -183,12 +187,12 @@ def main():
     val_loader = DataLoader(val_ds, shuffle=False, **loader_kwargs)
 
     backbone = build_resnet50_multich(num_channels=args.num_channels, num_classes=100)
-    model = NormalizedModel(backbone, mean=mean, std=std).to(device)
+    raw_model = NormalizedModel(backbone, mean=mean, std=std).to(device)
 
     train_criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     val_criterion = nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(
-        model.parameters(),
+        raw_model.parameters(),
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
@@ -209,10 +213,37 @@ def main():
 
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
+    start_epoch = 1
     best_val_acc = -1.0
     history = []
 
-    for epoch in range(1, args.epochs + 1):
+    if args.resume is not None:
+        if args.resume.exists():
+            ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+            raw_model.load_state_dict(ckpt["model_state_dict"])
+            if "optimizer_state_dict" in ckpt:
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            if "scheduler_state_dict" in ckpt:
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            if "scaler_state_dict" in ckpt:
+                scaler.load_state_dict(ckpt["scaler_state_dict"])
+            resumed_ep = int(ckpt["epoch"])
+            start_epoch = resumed_ep + 1
+            best_val_acc = float(ckpt.get("best_val_acc", ckpt.get("val_acc", -1.0)))
+            hist_path = res_dir / "train_history.json"
+            if hist_path.exists():
+                with open(hist_path, encoding="utf-8") as f:
+                    history = [h for h in json.load(f) if int(h.get("epoch", 0)) <= resumed_ep]
+            print(
+                f"[{tag}] Resumed from {args.resume} (epoch={resumed_ep}, best_val_acc={best_val_acc*100:.2f}%)",
+                flush=True,
+            )
+        else:
+            print(f"[{tag}] --resume path not found ({args.resume}), starting from epoch 1.", flush=True)
+
+    model = nn.DataParallel(raw_model) if use_dp else raw_model
+
+    for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
         model.train()
         tr_loss_sum = 0.0
@@ -273,20 +304,31 @@ def main():
             flush=True,
         )
 
-        ckpt = {
+        is_best = val_acc > best_val_acc
+        if is_best:
+            best_val_acc = val_acc
+
+        base_ckpt = {
             "mode": tag,
             "num_channels": int(args.num_channels),
             "epoch": epoch,
             "val_acc": val_acc,
+            "best_val_acc": best_val_acc,
             "mean": mean,
             "std": std,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": raw_model.state_dict(),
             "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
         }
-        torch.save(ckpt, run_dir / "last.pt")
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
-            torch.save(ckpt, run_dir / "best.pt")
+        if is_best:
+            torch.save(base_ckpt, run_dir / "best.pt")
+
+        last_ckpt = {
+            **base_ckpt,
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "scaler_state_dict": scaler.state_dict(),
+        }
+        torch.save(last_ckpt, run_dir / "last.pt")
 
         with open(res_dir / "train_history.json", "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
