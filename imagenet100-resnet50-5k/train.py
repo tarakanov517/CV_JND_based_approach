@@ -199,6 +199,7 @@ def save_training_curves(history: list[dict], out_path: Path, title: str):
 
 
 def main():
+    run_t0 = time.perf_counter()
     exp_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Train 5-channel quantile-La JND K ResNet-50 on ImageNet-100")
     parser.add_argument("--h5-dir", type=Path, default=exp_dir / "preprocessed_k5")
@@ -220,14 +221,22 @@ def main():
     parser.add_argument("--no-stage", action="store_true")
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--log-every", type=int, default=100)
+    parser.add_argument("--max-minutes", type=float, default=None)
     parser.add_argument("--max-samples", type=int, default=None)
     args = parser.parse_args()
 
     seed_everything(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = (device.type == "cuda") and (not args.no_amp)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
     n_gpus = torch.cuda.device_count() if device.type == "cuda" else 0
     use_dp = (n_gpus > 1) and (not args.no_dp)
+
+    if args.max_minutes is None:
+        max_minutes = 680.0 if Path("/kaggle/working").exists() else 0.0
+    else:
+        max_minutes = float(args.max_minutes)
 
     tag = f"k{args.num_channels}"
     run_dir = args.out_dir / tag
@@ -248,6 +257,7 @@ def main():
     print(
         f"[{tag}] ResNet-50 ({args.num_channels}ch) | device={device}, gpus={n_gpus}, dp={use_dp}, amp={use_amp}, "
         f"block_shuffle={use_block_shuffle}, h5_dir={active_h5_dir}, "
+        f"max_minutes={max_minutes:g}, "
         f"train={len(train_ds)}, val={len(val_ds)}, "
         f"label_smoothing={args.label_smoothing}, cutmix_p={args.cutmix_prob}, warmup={args.warmup_epochs}",
         flush=True,
@@ -333,8 +343,18 @@ def main():
             print(f"[{tag}] --resume path not found ({args.resume}), starting from epoch 1.", flush=True)
 
     model = nn.DataParallel(raw_model) if use_dp else raw_model
+    last_epoch_sec = 0.0
 
     for epoch in range(start_epoch, args.epochs + 1):
+        if max_minutes > 0.0 and last_epoch_sec > 0.0:
+            elapsed_s = time.perf_counter() - run_t0
+            if elapsed_s + last_epoch_sec * 1.15 > max_minutes * 60.0:
+                print(
+                    f"[{tag}] Soft time limit reached ({elapsed_s/60:.1f}/{max_minutes:.1f} min, "
+                    f"last_epoch={last_epoch_sec:.1f}s) -> stopping cleanly before epoch {epoch} so outputs are saved.",
+                    flush=True,
+                )
+                break
         if use_block_shuffle:
             train_ds.set_epoch(epoch)
         t0 = time.perf_counter()
@@ -388,6 +408,7 @@ def main():
         tr_acc = tr_correct / max(tr_total, 1)
         val_loss, val_acc = evaluate(model, val_loader, val_criterion, device)
         dt = time.perf_counter() - t0
+        last_epoch_sec = dt
         cur_lr = float(optimizer.param_groups[0]["lr"])
 
         rec = {
