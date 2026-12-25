@@ -2,10 +2,9 @@
 #SBATCH --job-name=r50_5k_prep
 #SBATCH --output=/home/misavinov/scratch/ws/my_space/foveated-jnd/imagenet100-resnet50-5k/logs/prep_data-%j.log
 #SBATCH --error=/home/misavinov/scratch/ws/my_space/foveated-jnd/imagenet100-resnet50-5k/logs/prep_data-%j.err
-#SBATCH --time=02:00:00
+#SBATCH --time=01:00:00
 #SBATCH --cpus-per-task=8
 #SBATCH --nodes=1
-#SBATCH --gpus=1
 #SBATCH --partition=rocky
 
 module purge

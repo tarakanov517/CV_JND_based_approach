@@ -2,7 +2,7 @@
 #SBATCH --job-name=r50_5k_trn
 #SBATCH --output=/home/misavinov/scratch/ws/my_space/foveated-jnd/imagenet100-resnet50-5k/logs/train_k5-%j.log
 #SBATCH --error=/home/misavinov/scratch/ws/my_space/foveated-jnd/imagenet100-resnet50-5k/logs/train_k5-%j.err
-#SBATCH --time=12:00:00
+#SBATCH --time=7:00:00
 #SBATCH --cpus-per-task=6
 #SBATCH --nodes=1
 #SBATCH --gpus=1

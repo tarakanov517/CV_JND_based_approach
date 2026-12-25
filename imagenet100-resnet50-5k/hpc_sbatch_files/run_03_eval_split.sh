@@ -3,11 +3,11 @@
 #SBATCH --output=/home/misavinov/scratch/ws/my_space/foveated-jnd/imagenet100-resnet50-5k/logs/eval_split-%A_task%a.log
 #SBATCH --error=/home/misavinov/scratch/ws/my_space/foveated-jnd/imagenet100-resnet50-5k/logs/eval_split-%A_task%a.err
 #SBATCH --array=0-3
-#SBATCH --time=00:45:00
+#SBATCH --time=00:30:00
 #SBATCH --cpus-per-task=8
 #SBATCH --nodes=1
 #SBATCH --gpus=1
-#SBATCH --partition=rocky,gpu-ef-quick
+#SBATCH --partition=rocky,gpu-ef-quick,test
 
 module purge
 module load Python

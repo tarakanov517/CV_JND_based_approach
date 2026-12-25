@@ -1,0 +1,7 @@
+scenario,attack,eps_255,accuracy
+rgb_whitebox,fgsm,2.0,0.4512
+transfer_rgb_to_k5,fgsm,2.0,0.7252
+k5_bpda_whitebox,fgsm,2.0,0.3692
+rgb_whitebox,pgd,2.0,0.0724
+transfer_rgb_to_k5,pgd,2.0,0.7532
+k5_bpda_whitebox,pgd,2.0,0.0432
